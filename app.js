@@ -1,99 +1,25 @@
-/* 산업연관분석 플랫폼
- * 입력 형식: Z 중간거래행렬(행=공급산업 i, 열=구매산업 j), 총산출액 x_j
- */
-let workbook=null, sectorNames=[], Z=[], x=[], L=[], indicators=[], charts={};
-const $=id=>document.getElementById(id);
-const fmt=(v,d=3)=>Number.isFinite(v)?v.toLocaleString('ko-KR',{maximumFractionDigits:d}):'-';
-const fmtMoney=(v)=>Number.isFinite(v)?v.toLocaleString('ko-KR',{maximumFractionDigits:2}):'-';
-function status(msg){$('statusText').textContent=msg}
-function setStatus(msg){status(msg)}
-function colLetter(n){let s='';while(n>0){let r=(n-1)%26;s=String.fromCharCode(65+r)+s;n=Math.floor((n-1)/26)}return s}
-function parseNum(v){if(typeof v==='number')return v;if(v===null||v===undefined||v==='')return 0;const n=Number(String(v).replace(/,/g,''));return Number.isFinite(n)?n:NaN}
-$('fileInput').addEventListener('change',e=>{
-  const f=e.target.files[0];if(!f)return;
-  $('fileName').textContent=f.name;
-  const reader=new FileReader();
-  reader.onload=ev=>{
-    try{
-      workbook=XLSX.read(ev.target.result,{type:'array'});
-      $('sheetSelect').innerHTML='';
-      workbook.SheetNames.forEach(n=>{const o=document.createElement('option');o.value=n;o.textContent=n;$('sheetSelect').appendChild(o)});
-      $('sheetSelect').disabled=false;$('loadDataBtn').disabled=false;
-      setStatus(`파일을 읽었습니다. ${workbook.SheetNames.length}개 시트 중 분석할 시트를 선택하세요.`);
-    }catch(err){setStatus('엑셀 파일을 읽지 못했습니다: '+err.message)}
-  };reader.readAsArrayBuffer(f);
-});
-$('loadDataBtn').addEventListener('click',()=>{try{loadWorkbookSheet()}catch(e){setStatus('분석 오류: '+e.message);console.error(e)}});
-function loadWorkbookSheet(){
-  const ws=workbook.Sheets[$('sheetSelect').value];if(!ws)throw Error('시트를 선택하세요.');
-  const rows=XLSX.utils.sheet_to_json(ws,{header:1,defval:null,raw:true});
-  const h=Number($('headerRow').value)-1, r=Number($('firstRow').value)-1, c=Number($('firstCol').value)-1, n=Number($('sectorCount').value), outCol=Number($('outputCol').value)-1;
-  if(!Number.isInteger(n)||n<1||r<0||c<0)throw Error('행·열·산업 개수를 확인하세요.');
-  if(rows.length<r+n)throw Error('지정한 행 범위가 시트 범위를 벗어났습니다.');
-  sectorNames=Array.from({length:n},(_,j)=>String(rows[h]?.[c+j]??`산업 ${j+1}`));
-  Z=Array.from({length:n},(_,i)=>Array.from({length:n},(_,j)=>{
-    const v=parseNum(rows[r+i]?.[c+j]);if(!Number.isFinite(v))throw Error(`${r+i+1}행 ${c+j+1}열에 숫자가 아닌 값이 있습니다.`);return v;
-  }));
-  if(outCol>=0){x=Array.from({length:n},(_,i)=>parseNum(rows[r+i]?.[outCol]));if(x.some(v=>!Number.isFinite(v)||v<=0))throw Error('총산출액 열에 0 이하 또는 숫자가 아닌 값이 있습니다.')}
-  else{x=Array.from({length:n},(_,j)=>Z.reduce((s,row)=>s+row[j],0));if(x.some(v=>v<=0))throw Error('열합으로 총산출액을 계산할 수 없습니다. 총산출액 열을 지정하세요.')}
-  analyze();setStatus(`${$('sheetSelect').value} 시트 분석 완료 · ${n}개 산업 · 단위 ${$('unitLabel').value||'미지정'}`);
-}
-function identity(n){return Array.from({length:n},(_,i)=>Array.from({length:n},(_,j)=>i===j?1:0))}
-function inverse(a){
-  const n=a.length,m=a.map((row,i)=>[...row,...identity(n)[i]]);
-  for(let col=0;col<n;col++){
-    let pivot=col;for(let r=col+1;r<n;r++)if(Math.abs(m[r][col])>Math.abs(m[pivot][col]))pivot=r;
-    if(Math.abs(m[pivot][col])<1e-12)throw Error('행렬이 역행렬을 갖지 않습니다. 산업 범위와 데이터 방향을 확인하세요.');
-    [m[col],m[pivot]]=[m[pivot],m[col]];
-    const div=m[col][col];for(let j=0;j<2*n;j++)m[col][j]/=div;
-    for(let r=0;r<n;r++){if(r===col)continue;const factor=m[r][col];for(let j=0;j<2*n;j++)m[r][j]-=factor*m[col][j]}
-  }return m.map(row=>row.slice(n));
-}
-function analyze(){
-  const n=Z.length,A=Z.map(row=>row.map((v,j)=>v/x[j]));
-  L=inverse(identity(n).map((row,i)=>row.map((v,j)=>v-A[i][j])));
-  const rowSums=Array(n).fill(0),colSums=Array(n).fill(0);
-  for(let i=0;i<n;i++)for(let j=0;j<n;j++){rowSums[i]+=L[i][j];colSums[j]+=L[i][j]}
-  const avg=colSums.reduce((a,b)=>a+b,0)/n;
-  indicators=sectorNames.map((name,i)=>({name,production:colSums[i],influence:colSums[i]/avg,sensitivity:rowSums[i]/avg,output:x[i]}));
-  render();
-}
-function render(){
-  const n=sectorNames.length,unit=$('unitLabel').value||'미지정';
-  $('kpiCount').textContent=n;$('kpiProduction').textContent=fmt(indicators.reduce((s,d)=>s+d.production,0)/n);
-  $('kpiInfluence').textContent=fmt(indicators.reduce((s,d)=>s+d.influence,0)/n);
-  $('kpiSensitivity').textContent=fmt(indicators.reduce((s,d)=>s+d.sensitivity,0)/n);
-  $('unitPill').textContent='단위: '+unit;
-  $('resultsBody').innerHTML=indicators.map(d=>`<tr><td><strong>${esc(d.name)}</strong></td><td>${fmt(d.production)}</td><td>${fmt(d.influence)}</td><td>${fmt(d.sensitivity)}</td><td>${fmtMoney(d.output)} ${esc(unit)}</td></tr>`).join('');
-  const ranked=[...indicators].sort((a,b)=>b.influence-a.influence);
-  $('rankingBody').innerHTML=ranked.map((d,i)=>`<tr><td>${i+1}</td><td><strong>${esc(d.name)}</strong></td><td>${fmt(d.influence)}</td><td>${fmt(d.sensitivity)}</td><td>${d.influence>=1?'평균보다 큰 전방위 파급': '평균보다 낮은 영향력'}</td></tr>`).join('');
-  $('simSector').innerHTML=sectorNames.map((s,i)=>`<option value="${i}">${esc(s)}</option>`).join('');$('simSector').disabled=false;$('simulateBtn').disabled=false;
-  drawChart('productionChart',{type:'bar',data:{labels:sectorNames,datasets:[{label:'생산유발계수',data:indicators.map(d=>d.production),backgroundColor:'#3977d5',borderRadius:5} ]},options:chartOptions()});
-  drawChart('linkageChart',{type:'bar',data:{labels:sectorNames,datasets:[{label:'영향력계수',data:indicators.map(d=>d.influence),backgroundColor:'#3977d5'},{label:'감응도계수',data:indicators.map(d=>d.sensitivity),backgroundColor:'#18a6a0'}]},options:chartOptions()});
-  $('simResults').innerHTML='<div class="empty">산업과 최종수요 증가액을 선택한 뒤 계산을 실행하세요.</div>';
-}
-function chartOptions(){return{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{boxWidth:10,font:{family:'Noto Sans KR'}}}},scales:{x:{ticks:{font:{size:10}}},y:{beginAtZero:true}}}}
-function drawChart(id,config){if(charts[id])charts[id].destroy();charts[id]=new Chart($(id),config)}
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-$('simulateBtn').addEventListener('click',()=>{
-  if(!L.length)return;
-  const j=Number($('simSector').value),shock=Number($('shockAmount').value);
-  if(!Number.isFinite(shock)||shock<0){setStatus('최종수요 증가액은 0 이상의 숫자로 입력하세요.');return}
-  const delta=Array(sectorNames.length).fill(0);delta[j]=shock;
-  const effects=L.map(row=>row.reduce((s,v,k)=>s+v*delta[k],0));
-  const total=effects.reduce((a,b)=>a+b,0);
-  $('simResults').innerHTML=`<div class="sim-metric"><span>총 생산유발액</span><strong>${fmtMoney(total)} ${esc($('simUnit').value)}</strong></div><div class="sim-metric"><span>직접 최종수요 증가액</span><strong>${fmtMoney(shock)} ${esc($('simUnit').value)}</strong></div><div class="sim-metric"><span>간접 생산유발액</span><strong>${fmtMoney(total-shock)} ${esc($('simUnit').value)}</strong></div>`;
-  drawChart('simulationChart',{type:'bar',data:{labels:sectorNames,datasets:[{label:'산업별 생산유발액',data:effects,backgroundColor:'#159b91',borderRadius:5}]},options:chartOptions()});
-  setStatus(`${sectorNames[j]} 산업의 최종수요 ${fmtMoney(shock)} ${$('simUnit').value} 증가를 가정한 결과입니다.`);
-});
-$('sampleBtn').addEventListener('click',()=>{
-  sectorNames=['농림수산품','광산품','제조업','전력·가스','서비스'];
-  Z=[[20,5,30,2,8],[2,3,12,1,3],[15,10,180,25,45],[3,2,20,15,18],[12,8,55,20,95]];
-  x=[100,80,500,120,300];$('unitLabel').value='억원';$('simUnit').value='억원';analyze();
-  setStatus('내장 예시 데이터로 분석 중입니다. 실제 과제 데이터가 아닌 기능 시연용 가상 데이터입니다.');
-});
-$('downloadSampleBtn').addEventListener('click',()=>{
-  const data=[['산업','농림수산품','광산품','제조업','전력·가스','서비스','총산출액'],
-  ['농림수산품',20,5,30,2,8,100],['광산품',2,3,12,1,3,80],['제조업',15,10,180,25,45,500],['전력·가스',3,2,20,15,18,120],['서비스',12,8,55,20,95,300]];
-  const ws=XLSX.utils.aoa_to_sheet(data),wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'산업연관표');XLSX.writeFile(wb,'산업연관표_예시데이터.xlsx');
-});
+'use strict';
+const $=id=>document.getElementById(id), fmt=new Intl.NumberFormat('ko-KR',{maximumFractionDigits:6}), f=x=>Number.isFinite(x)?fmt.format(x):String(x??'—');
+let worker,seq=0, pending=new Map(), loaded=null, view=null, viewSeq=0, result=null, charts=[], busy=false;
+function start(){worker=new Worker('./worker.js');worker.onmessage=({data:m})=>{if(m.type==='status'){$('status').textContent=m.text;return;}const p=pending.get(m.id);if(!p)return;clearTimeout(p.timer);pending.delete(m.id);m.ok?p.resolve(m.result):p.reject(Error(m.error));};worker.onerror=()=>stop('분석 작업을 실행하지 못했습니다. 배포 파일과 네트워크를 확인하세요.');}
+function stop(msg){worker?.terminate();worker=null;for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error(msg));}pending.clear();loaded=null;$('exploreFields').disabled=true;$('simFields').disabled=true;}
+function call(type,payload){return new Promise((resolve,reject)=>{if(!worker)start();const id=++seq,timer=setTimeout(()=>stop('처리 시간이 초과되었습니다. 인터넷 연결을 확인한 뒤 다시 불러오세요.'),180000);pending.set(id,{resolve,reject,timer});try{worker.postMessage({id,type,payload},payload instanceof ArrayBuffer?[payload]:[]);}catch(e){clearTimeout(timer);pending.delete(id);reject(e);}});}
+function opts(id,list){$(id).replaceChildren(...list.map(([key,label])=>new Option(label,key)));}
+function rows(id,list){const frag=document.createDocumentFragment();for(const cols of list){const tr=document.createElement('tr');for(const value of cols)tr.insertCell().textContent=value;frag.append(tr);}$(id).replaceChildren(frag);}
+function clear(){result=null;$('result').hidden=true;charts.forEach(c=>c.destroy());charts=[];}
+function applyLoad(m,label){loaded=m;opts('sheet',m.sheets.map(s=>[s,s]));if(m.sheets.includes('생산유발계수'))$('sheet').value='생산유발계수';opts('sector',m.sectors.map(s=>[s.code,`${s.code} · ${s.name}`]));$('count').textContent=f(m.sectors.length)+'개';$('sheets').textContent=f(m.sheets.length)+'개';$('level').textContent='기본부문';$('validation').textContent='통과';$('source').textContent=`자료 파일: ${label} · 계수 검증 최대 잔차: ${Math.max(...Object.values(m.residuals)).toExponential(2)}`;$('status').textContent='자료 로딩과 유발계수 검증을 완료했습니다.';$('simStatus').textContent='산업과 최종수요 증가액을 선택하세요.';$('exploreFields').disabled=false;$('simFields').disabled=false;}
+async function load(get,label){if(busy)return;busy=true;++viewSeq;stop('자료가 변경되었습니다.');view=null;clear();rows('cells',[]);for(const id of ['count','sheets','level','validation'])$(id).textContent='—';$('load').disabled=$('file').disabled=true;$('status').textContent='Excel 파일 불러오는 중…';$('source').textContent='자료 파일: '+label;$('exploreInfo').textContent=$('simStatus').textContent='자료 준비 중…';try{const bytes=await get();applyLoad(await call('init',bytes),label);await explore('',true);}catch(e){stop('자료 로딩 실패');$('status').textContent='불러오기 실패: '+e.message;$('exploreInfo').textContent=$('simStatus').textContent='지원하는 Excel 파일을 다시 불러오세요.';}finally{busy=false;$('load').disabled=$('file').disabled=false;}}
+$('load').onclick=()=>load(async()=>{const r=await fetch('./data/io-2023.xlsx');if(!r.ok)throw Error(`기본 파일을 읽을 수 없습니다 (HTTP ${r.status}).`);return r.arrayBuffer();},'data/io-2023.xlsx');
+$('file').onchange=e=>{const file=e.target.files[0];if(file)load(()=>file.arrayBuffer(),file.name);e.target.value='';};
+const match=(s,q)=>(String(s.code)+' '+String(s.name)).toLowerCase().includes(q.trim().toLowerCase());
+function filterCols(){const list=view?.cells.filter(s=>match(s,$('colSearch').value))??[];rows('cells',list.length?list.map(s=>[s.code,s.name,f(s.value)]):[['—','표시할 항목 없음','—']]);}
+function filterRows(){const list=view?.rows.filter(s=>match(s,$('rowSearch').value))??[];opts('row',list.map(s=>[s.code,`${s.code} · ${s.name}`]));if(!list.length){$('useRow').disabled=true;return;}if(list.some(s=>s.code===view.selected))$('row').value=view.selected;else explore($('row').value);}
+async function explore(code='',reset=false){if(!loaded)return;const id=++viewSeq,sheet=$('sheet').value;$('useRow').disabled=true;$('exploreInfo').textContent='시트 조회 중…';if(reset){view=null;opts('row',[]);rows('cells',[]);$('rowSearch').value=$('colSearch').value='';}try{const m=await call('explore',{sheet,row:code});if(id!==viewSeq)return;view=m;filterRows();filterCols();$('useRow').disabled=$('row').value!==m.selected||!loaded.sectors.some(s=>s.code===m.selected);$('exploreInfo').textContent=`${sheet} · ${m.name} (${m.selected}) · 원표 단위: ${m.unit}`;}catch(e){if(id!==viewSeq)return;view=null;opts('row',[]);rows('cells',[]);$('exploreInfo').textContent='이 시트를 조회할 수 없습니다: '+e.message;}}
+$('sheet').onchange=()=>explore('',true);$('row').onchange=()=>explore($('row').value);$('rowSearch').oninput=filterRows;$('colSearch').oninput=filterCols;
+$('useRow').onclick=()=>{if(!view||!loaded?.sectors.some(s=>s.code===view.selected))return;$('sector').value=view.selected;resetSim();location.hash='simulation';$('sector').focus();};
+function chart(id,data,key){const top=[...data].sort((a,b)=>b[key]-a[key]).slice(0,8);charts.push(new Chart($(id),{type:'bar',data:{labels:top.map(s=>`${s.code} ${s.name}`),datasets:[{data:top.map(s=>s[key]),backgroundColor:'#1751D0'}]},options:{indexAxis:'y',maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{x:{beginAtZero:true,grid:{color:'#E2E6F0'}},y:{grid:{display:false}}}}}));}
+let simSeq=0;function resetSim(){++simSeq;clear();$('simStatus').textContent='계산하기를 눌러 결과를 확인하세요.';}
+$('sector').onchange=resetSim;$('amount').oninput=resetSim;
+$('form').onsubmit=async e=>{e.preventDefault();if(!loaded||busy)return;const id=++simSeq, dataset=loaded,code=$('sector').value,amount=$('amount').valueAsNumber;clear();if(!(amount>0)||!Number.isFinite(amount)){$('simStatus').textContent='0보다 큰 증가액을 입력하세요.';return;}$('simStatus').textContent='파급효과 계산 중…';try{const m=await call('simulate',[{code,amount}]);if(id!==simSeq||dataset!==loaded)return;result={m,code};const labels=[['총생산유발액',f(m.production)+' 억원'],['총수입유발액',f(m.imports)+' 억원'],['총부가가치유발액',f(m.valueAdded)+' 억원'],['생산유발계수',f(m.multiplier)+' 배']];$('metrics').replaceChildren(...labels.map(([label,value])=>{const a=document.createElement('article'),s=document.createElement('span'),b=document.createElement('strong');s.textContent=label;b.textContent=value;a.append(s,b);return a;}));rows('effects',m.rows.map(r=>[r.code,r.name,f(r.production),f(r.imports),f(r.valueAdded)]));$('result').hidden=false;$('simStatus').textContent=`${dataset.sectors.find(s=>s.code===code)?.name??code} · 최종수요 ${f(m.demand)}억원 증가`;$('result').querySelector('.chart-grid').hidden=!window.Chart;if(window.Chart){try{chart('production',m.rows,'production');chart('valueAdded',m.rows,'valueAdded');}catch{$('simStatus').textContent+=' · 그래프를 표시하지 못했습니다. 결과표를 확인하세요.';}}else $('simStatus').textContent+=' · 그래프 라이브러리를 불러오지 못했습니다.';}catch(e){if(id===simSeq&&dataset===loaded)$('simStatus').textContent='계산 실패: '+e.message;}};
+$('csv').onclick=()=>{if(!result)return;const {m,code}=result, esc=v=>{let s=String(v);if(typeof v==='string'&&/^\s*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};const csv=[['수요 산업 코드','최종수요 증가액 (억원)','산업 코드','산업명','생산유발액 (억원)','수입유발액 (억원)','부가가치유발액 (억원)'],...m.rows.map(r=>[code,m.demand,r.code,r.name,r.production,r.imports,r.valueAdded])].map(r=>r.map(esc).join(',')).join('\r\n');const url=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download='industry-effects.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+function nav(){const current=location.hash||'#dashboard';document.querySelectorAll('nav a').forEach(a=>{if(a.hash===current)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current');});}window.addEventListener('hashchange',nav);nav();
