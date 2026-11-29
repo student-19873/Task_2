@@ -1,32 +1,14 @@
-const BASE = 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
-let py;
-let chain = Promise.resolve();
-async function handle({id,type,payload}) {
-  try {
-    let result;
-    if(type==='init') {
-      postMessage({type:'status',text:'Python 실행 환경 준비 중…'});
-      importScripts(BASE+'pyodide.js');
-      py=await loadPyodide({indexURL:BASE});
-      await py.loadPackage(['numpy','micropip']);
-      await py.runPythonAsync("import micropip\nawait micropip.install('openpyxl==3.1.5')");
-      const response=await fetch('./model.py');
-      if(!response.ok) throw Error('model.py를 불러올 수 없습니다.');
-      await py.runPythonAsync(await response.text());
-      postMessage({type:'status',text:'Excel 읽기와 계수 검증 중…'});
-      py.globals.set('raw_input',new Uint8Array(payload));
-      await py.runPythonAsync('raw_bytes = raw_input.to_py()');
-      result=await py.runPythonAsync('initialize(raw_bytes)');
-      await py.runPythonAsync('del raw_input, raw_bytes');
-    } else if(type==='explore') {
-      py.globals.set('sheet_input',payload.sheet);
-      py.globals.set('row_input',payload.row||'');
-      result=py.runPython('explore(sheet_input, row_input)');
-    } else {
-      py.globals.set('scenario_input',JSON.stringify(payload));
-      result=py.runPython('simulate(scenario_input)');
-    }
-    postMessage({id,ok:true,result:JSON.parse(result)});
-  } catch(error) { postMessage({id,ok:false,error:String(error)}); }
-}
-onmessage=e=>{ chain=chain.then(()=>handle(e.data)); };
+'use strict';
+const TOTAL='A표_총거래표(생산자)', DOM='A표_국산거래표(생산자)', IMP='A표_수입거래표(생산자)', LEVELS=['기본부문','소분류','중분류','대분류'];
+const t=v=>String(v??'').trim(), tick=text=>postMessage({type:'status',text});
+let book, codes, names, classes, base, byLevel;
+function finite(v){if(typeof v!=='number'||!Number.isFinite(v))throw Error('거래표에 누락되거나 숫자가 아닌 값이 있습니다.');return v;}
+function readBook(bytes){if(!self.XLSX){try{importScripts('https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js');}catch{try{importScripts('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js');}catch{throw Error('Excel 읽기 라이브러리에 연결하지 못했습니다. 인터넷 연결을 확인하세요.');}}}const w=XLSX.read(bytes,{type:'array'});return Object.fromEntries(w.SheetNames.map(s=>[s,XLSX.utils.sheet_to_json(w.Sheets[s],{header:1,range:0,defval:null,blankrows:true,raw:true})]));}
+function index(rows){return [new Map(rows.slice(6).map(r=>[t(r[0]),r])),new Map(rows[4].map((v,i)=>[t(v),i]))];}
+function setup(raw,mapping){book=raw;classes=mapping;byLevel=new Map();for(const s of [TOTAL,DOM,IMP,'생산유발계수','수입유발계수','부가가치유발계수'])if(!book[s]?.[5])throw Error('2023년 기본부문 워크북이 아닙니다. 필요한 시트: '+s);const r=book[TOTAL];codes=r[4].slice(2).map(t).filter(v=>/^\d{4}$/.test(v)&&Number(v)<9000);if(codes.length!==380||new Set(codes).size!==380||codes.some(c=>!classes[c]))throw Error('한국은행 상품분류표의 380개 기본부문 코드와 일치하지 않습니다.');const [rr,ci]=index(r);names=codes.map(c=>t(rr.get(c)?.[1]));const x=codes.map(c=>finite(rr.get(c)?.[ci.get('9310')])), va=codes.map(c=>finite(rr.get('9690')?.[ci.get(c)]));function matrix(s){const [ri,cj]=index(book[s]);return codes.map(c=>codes.map(k=>finite(ri.get(c)?.[cj.get(k)])));}base={x,va,d:matrix(DOM),m:matrix(IMP),effects:['생산유발계수','수입유발계수','부가가치유발계수'].map(matrix)};return {levels:LEVELS, ...describe(LEVELS[0])};}
+function group(level){if(byLevel.has(level))return byLevel.get(level);const pos=LEVELS.indexOf(level);if(pos<0)throw Error('분류 수준을 확인하세요.');const groups=[],lookup=new Map();const map=codes.map((code,i)=>{const [c,n]=pos?classes[code][pos-1]:[code,names[i]];if(!lookup.has(c)){lookup.set(c,groups.length);groups.push({code:c,name:n});}return lookup.get(c);});const n=groups.length,x=Array(n).fill(0),va=Array(n).fill(0),d=Array.from({length:n},()=>Array(n).fill(0)),m=d.map(r=>r.slice());for(let i=0;i<codes.length;i++){const p=map[i];x[p]+=base.x[i];va[p]+=base.va[i];for(let j=0;j<codes.length;j++){d[p][map[j]]+=base.d[i][j];m[p][map[j]]+=base.m[i][j];}}const g={groups,x,va,d,m,pos,lookup};byLevel.set(level,g);return g;}
+function describe(level){const g=group(level);return {sectors:g.groups,sheets:g.pos?[TOTAL,DOM,IMP]:Object.keys(book),output:g.x.reduce((a,b)=>a+b,0),valueAdded:g.va.reduce((a,b)=>a+b,0)};}
+function explore({level,sheet,row}){const g=group(level);if(g.pos){if(![TOTAL,DOM,IMP].includes(sheet))throw Error('이 분류에서 제공하지 않는 시트입니다.');const i=g.lookup.get(row)??0;return {rows:g.groups,selected:g.groups[i].code,name:g.groups[i].name,unit:'백만원 · 기본부문 거래액을 집계',cells:g.groups.map((s,j)=>({...s,value:sheet===DOM?g.d[i][j]:sheet===IMP?g.m[i][j]:g.d[i][j]+g.m[i][j]}))};}const rows=book[sheet];if(!rows?.[5])throw Error('지원하지 않는 시트입니다.');const rr=rows.slice(6).filter(r=>t(r[0])&&t(r[1]));const selected=rr.find(r=>t(r[0])===row)??rr[0];if(!selected)throw Error('조회할 행이 없습니다.');return {rows:rr.map(r=>({code:t(r[0]),name:t(r[1])})),selected:t(selected[0]),name:t(selected[1]),unit:t(rows[3][0])||'계수·비율 (항목명 확인)',cells:rows[4].flatMap((v,i)=>i>=2&&t(v)?[{code:t(v),name:t(rows[5][i]),value:selected[i]??null}]:[])};}
+function solve(a,b){const n=b.length,m=a.map((r,i)=>[...r,b[i]]);for(let j=0;j<n;j++){let p=j;for(let i=j+1;i<n;i++)if(Math.abs(m[i][j])>Math.abs(m[p][j]))p=i;if(Math.abs(m[p][j])<1e-12)throw Error('투입계수행렬을 풀 수 없습니다.');[m[p],m[j]]=[m[j],m[p]];for(let i=j+1;i<n;i++){const k=m[i][j]/m[j][j];for(let l=j+1;l<=n&&k!==0;l++)m[i][l]-=k*m[j][l];}}const x=Array(n).fill(0);for(let i=n-1;i>=0;i--){let v=m[i][n];for(let j=i+1;j<n;j++)v-=m[i][j]*x[j];x[i]=v/m[i][i];}return x;}
+function simulate({level,code,amount}){if(!(Number.isFinite(amount)&&amount>0))throw Error('최종수요 증가액은 0보다 커야 합니다.');const g=group(level), k=g.lookup.get(code);if(k===undefined)throw Error('이 분류에 없는 산업입니다.');let x,m,v;if(!g.pos){[x,m,v]=base.effects.map(z=>z.map(r=>r[k]*amount));}else{const n=g.groups.length;const mat=g.d.map((r,i)=>r.map((z,j)=>(i===j?1:0)-(g.x[j]===0?0:z/g.x[j])));x=solve(mat,Array.from({length:n},(_,i)=>i===k?amount:0));const weighted=x.map((z,i)=>g.x[i]===0?0:z/g.x[i]);m=g.m.map(r=>r.reduce((s,z,j)=>s+z*weighted[j],0));v=g.va.map((z,i)=>z*weighted[i]);}const sum=z=>z.reduce((a,b)=>a+b,0);if([...x,...m,...v,sum(x),sum(m),sum(v),sum(x)/amount].some(z=>!Number.isFinite(z)))throw Error('계산 결과가 유한하지 않습니다. 입력액을 확인하세요.');return {demand:amount,production:sum(x),imports:sum(m),valueAdded:sum(v),multiplier:sum(x)/amount,rows:g.groups.map((s,i)=>({...s,production:x[i],imports:m[i],valueAdded:v[i]})).sort((a,b)=>b.production-a.production)};}
+self.onmessage=async({data:{id,type,payload}})=>{try{let result;if(type==='init'){tick('Excel 구조와 한국은행 상품분류를 확인하는 중…');const resp=await fetch('./io-classification.json');if(!resp.ok)throw Error('io-classification.json을 저장소 최상위에 올려 주세요.');const mapping=await resp.json();let raw;try{if(!payload.bytes)throw Error("기본 Excel 파일을 읽을 수 없습니다.");raw=readBook(payload.bytes); }catch(e){if(!payload.useFallback||(payload.bytes&&!e.message.includes("라이브러리"))||typeof DecompressionStream!=="function")throw e;tick("기본 Excel을 직접 읽을 수 없어 동일 자료의 백업을 읽는 중…");const b=await fetch("./io-2023-fallback.json.gz");if(!b.ok)throw Error("기본 Excel과 백업을 모두 읽지 못했습니다. 배포 파일을 확인하세요.");const bytes=await b.arrayBuffer();raw=await (new Uint8Array(bytes)[0]===31?new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).json():new Response(bytes).json());}result=setup(raw,mapping);}else if(type==='level')result=describe(payload.level);else if(type==='explore')result=explore(payload);else if(type==='simulate')result=simulate(payload);else throw Error('알 수 없는 분석 요청입니다.');postMessage({id,ok:true,result});}catch(e){postMessage({id,ok:false,error:e.message||String(e)});}};
